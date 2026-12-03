@@ -11,6 +11,9 @@ on:
       - '**.sh'
       - '.github/workflows/test.yml'
       - 'index.js'
+      - 'lib.js'
+      - 'shell.js'
+      - 'cleanup.js'
       - 'conf/*'
       - 'hooks/*'
 
@@ -91,11 +94,19 @@ jobs:
       shell: hurd {0}
       run: |
         pwd
+        [ "$(pwd)" = "$GITHUB_WORKSPACE" ]
+        echo "fromshellstep" > shellstep.txt
         uname -a
         ls -lah
         whoami
         nproc
         free -h
+
+    - name: Test custom shell copyback
+      run: |
+        set -e
+        grep "fromshellstep" "$GITHUB_WORKSPACE/shellstep.txt"
+        [ ! -L "$GITHUB_WORKSPACE/../../work" ] || { echo "unexpected self-referencing work symlink"; exit 1; }
 
 
   test-error:
