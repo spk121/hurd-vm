@@ -245,10 +245,23 @@ export async function pullFromVM(method, sshHost, work, vmwork, debug) {
       sshProc.stdout.pipe(tarProc.stdin);
       sshProc.stderr.on('data', (d) => core.info(`[SSH] ${d}`));
       tarProc.stderr.on('data', (d) => core.info(`[TAR] ${d}`));
-      sshProc.on('close', (code) => { if (code !== 0) reject(new Error(`SSH exited ${code}`)); });
-      tarProc.on('close', (code) => { if (code !== 0) reject(new Error(`tar exited ${code}`)); else resolve(); });
-      sshProc.on('error', reject);
-      tarProc.on('error', reject);
+      // Settle only once both sides have exited, and succeed only if both did:
+      // tar can exit 0 on a complete archive even though the remote side failed.
+      const codes = {};
+      let settled = false;
+      const fail = (err) => { if (!settled) { settled = true; reject(err); } };
+      const done = (name, code) => {
+        codes[name] = code;
+        if (!('ssh' in codes) || !('tar' in codes) || settled) return;
+        settled = true;
+        if (codes.ssh !== 0) reject(new Error(`SSH exited ${codes.ssh}`));
+        else if (codes.tar !== 0) reject(new Error(`tar exited ${codes.tar}`));
+        else resolve();
+      };
+      sshProc.on('close', (code) => done('ssh', code));
+      tarProc.on('close', (code) => done('tar', code));
+      sshProc.on('error', fail);
+      tarProc.on('error', fail);
     });
   } else {
     await exec.exec("rsync", [
