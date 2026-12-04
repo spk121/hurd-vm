@@ -551,6 +551,16 @@ async function main() {
       // Save before starting, so the post step can stop QEMU even if a later step fails.
       core.saveState('pidFile', path.join(os.tmpdir(), 'hurd-vm.pid'));
       await startQemu(qemuSystem, imagePath, mem, cpu, sshPort, natPortsList, debug);
+      // Also record QEMU's pid itself, so cleanup does not depend on the pid
+      // file still being there when the post step runs.
+      const pidFile = path.join(os.tmpdir(), 'hurd-vm.pid');
+      try {
+        const qemuPid = fs.readFileSync(pidFile, 'utf8').trim();
+        core.saveState('qemuPid', qemuPid);
+        core.info(`QEMU pid: ${qemuPid}`);
+      } catch (e) {
+        core.warning(`Could not read QEMU pid file ${pidFile}: ${e.message}`);
+      }
     } finally {
       core.endGroup();
     }
