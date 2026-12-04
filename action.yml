@@ -24,7 +24,7 @@ inputs:
     description: 'How to synchronize the source code to/from the VM. Accepted values: rsync, scp, no. Default is rsync (falls back to scp if rsync is not installed in the VM).'
     required: false
   copyback:
-    description: 'whether or not to copy the build result repo back from the VM to the host, default is true'
+    description: 'Whether or not to copy the work tree back from the VM to the host. Copyback also happens when prepare or run fails. Default is true.'
     required: false
   debug:
     description: 'output debug message'

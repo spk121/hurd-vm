@@ -6,11 +6,14 @@ on:
     types: [ published ]
   push:
     branches:
-      - '*'
+      - '**'
     paths:
       - '**.sh'
       - '.github/workflows/test.yml'
       - 'index.js'
+      - 'lib.js'
+      - 'shell.js'
+      - 'cleanup.js'
       - 'conf/*'
       - 'hooks/*'
 
@@ -91,11 +94,19 @@ jobs:
       shell: hurd {0}
       run: |
         pwd
+        [ "$(pwd)" = "$GITHUB_WORKSPACE" ] || { echo "wrong working directory: $(pwd)"; exit 1; }
+        echo "fromshellstep" > shellstep.txt
         uname -a
         ls -lah
         whoami
         nproc
         free -h
+
+    - name: Test custom shell copyback
+      run: |
+        set -e
+        grep "fromshellstep" "$GITHUB_WORKSPACE/shellstep.txt"
+        [ ! -L "$GITHUB_WORKSPACE/../../work" ] || { echo "unexpected self-referencing work symlink"; exit 1; }
 
 
   test-error:
@@ -110,7 +121,9 @@ jobs:
       uses: ./
       with:
         debug: true
+        sync: scp
         run: |
+          echo "logfromfailedrun" > failed-run.log
           echo "this is an error"
           false
     - name: Verify that the previous step failed
@@ -118,6 +131,10 @@ jobs:
       run: |
         echo "The step was expected to fail, but it succeeded!"
         exit 1
+    - name: Verify copyback happened despite the failure
+      run: |
+        set -e
+        grep "logfromfailedrun" "$GITHUB_WORKSPACE/failed-run.log"
     - name: Verify that the previous step succeeded
       if: steps.testerr.outcome == 'failure'
       run: |

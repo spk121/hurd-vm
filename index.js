@@ -5,8 +5,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as https from 'https';
-import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { execSSH, shellQuote, pushToVM, pullFromVM, QUICK, QUICK_RM } from './lib.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,120 +52,71 @@ function parseConfig(filePath, initialEnv = {}) {
   return env;
 }
 
-function downloadFile(url, dest) {
+function downloadFileOnce(url, dest) {
   return new Promise((resolve, reject) => {
-    core.info(`Downloading ${url} to ${dest}`);
     const file = fs.createWriteStream(dest);
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      file.destroy();
+      fs.unlink(dest, () => { });
+      reject(err);
+    };
 
     const handleResponse = (response) => {
       if (response.statusCode === 301 || response.statusCode === 302 || response.statusCode === 307 || response.statusCode === 308) {
         if (response.headers.location) {
           core.info(`Redirecting to ${response.headers.location}`);
-          https.get(response.headers.location, handleResponse).on('error', (err) => {
-            fs.unlink(dest, () => { });
-            reject(err);
-          });
+          https.get(response.headers.location, handleResponse).on('error', fail);
           return;
         }
       }
 
       if (response.statusCode !== 200) {
-        fs.unlink(dest, () => { });
-        reject(new Error(`Failed to download ${url}: Status Code ${response.statusCode}`));
+        fail(new Error(`Failed to download ${url}: Status Code ${response.statusCode}`));
         return;
       }
 
+      // A socket reset mid-body errors on the response stream, not the
+      // request; without this the file never 'finish'es and the job hangs.
+      response.on('error', fail);
       response.pipe(file);
     };
 
-    const request = https.get(url, handleResponse);
-
-    request.on('error', (err) => {
-      fs.unlink(dest, () => { });
-      reject(err);
-    });
+    https.get(url, handleResponse).on('error', fail);
 
     file.on('finish', () => {
+      if (settled) return;
+      settled = true;
       file.close(() => resolve());
     });
 
-    file.on('error', (err) => {
-      fs.unlink(dest, () => { });
-      reject(err);
-    });
+    file.on('error', fail);
   });
 }
 
-// Safely quote a value for POSIX shell assignment.
-// Single-quoting is used; internal single-quotes are handled with the
-// classic  '  →  '\''  technique.
-function shellQuote(value) {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
-}
-
-async function execSSH(cmd, sshConfig, ignoreReturn = false, silent = false) {
-  core.info(`Exec SSH: ${cmd}`);
-
-  const sshHost = sshConfig.host;
-  const work = sshConfig.work;
-  const vmwork = sshConfig.vmwork;
-  const userEnvNames = sshConfig.userEnvNames || [];
-
-  const args = [
-    "-o", "StrictHostKeyChecking=no",
-    "-o", "UserKnownHostsFile=/dev/null",
-  ];
-
-  let envExports = "";
-  let githubCmdFilesSetup = "";
-
-  // For Hurd, the work path differs from the host - rewrite GITHUB_* paths
-  if (work && vmwork && work !== vmwork) {
-    const workRegex = new RegExp(work.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-    for (const key of Object.keys(process.env)) {
-      if (key.startsWith('GITHUB_') || key === 'CI') {
-        const val = process.env[key] || "";
-        const newVal = val.replace(workRegex, vmwork);
-        envExports += `export ${key}=${shellQuote(newVal)}\n`;
+// Transient network errors (e.g. ECONNRESET) should not fail the whole job:
+// retry a few times with a growing backoff before giving up.
+// (Ported from vmactions/freebsd-vm.)
+async function downloadFile(url, dest, retries = 4) {
+  core.info(`Downloading ${url} to ${dest}`);
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      await downloadFileOnce(url, dest);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        const delayMs = 3000 * (attempt + 1);
+        core.warning(`Download failed: ${err.message}, retrying in ${delayMs / 1000}s (${attempt + 1}/${retries})...`);
+        await new Promise((r) => setTimeout(r, delayMs));
       }
     }
-    // Also export user-specified env vars with path rewriting
-    for (const key of userEnvNames) {
-      if (key && !key.startsWith('GITHUB_') && key !== 'CI' && process.env[key] !== undefined) {
-        const val = process.env[key] || "";
-        const newVal = val.replace(workRegex, vmwork);
-        envExports += `export ${key}=${shellQuote(newVal)}\n`;
-      }
-    }
-
-    githubCmdFilesSetup = [
-      'for f in "$GITHUB_ENV" "$GITHUB_OUTPUT" "$GITHUB_PATH" "$GITHUB_STATE" "$GITHUB_STEP_SUMMARY"; do',
-      '  if [ -n "${f:-}" ]; then',
-      '    mkdir -p "$(dirname "$f")"',
-      '    : >> "$f"',
-      '  fi',
-      'done',
-      'if [ -n "${GITHUB_EVENT_PATH:-}" ]; then',
-      '  mkdir -p "$(dirname "$GITHUB_EVENT_PATH")"',
-      '  if [ ! -e "$GITHUB_EVENT_PATH" ]; then',
-      "    printf '{}' > \"$GITHUB_EVENT_PATH\"",
-      '  fi',
-      'fi',
-      ''
-    ].join('\n');
   }
-
-  try {
-    const fullCmd = "set -eu\n" + envExports + githubCmdFilesSetup + cmd;
-    await exec.exec("ssh", [...args, sshHost, "sh"], {
-      input: Buffer.from(fullCmd),
-      silent: silent
-    });
-  } catch (err) {
-    if (!ignoreReturn) {
-      throw err;
-    }
-  }
+  throw lastErr;
 }
 
 async function handleErrorWithDebug(sshHost, debug) {
@@ -247,43 +198,6 @@ async function install(sync, debug) {
   }
 }
 
-
-async function scpToVM(sshHost, work, vmwork, debug) {
-  core.info(`==> Ensuring ${vmwork} exists...`);
-  await execSSH(`mkdir -p ${vmwork}`, { host: sshHost, work, vmwork });
-
-  core.info("==> Uploading files via scp (excluding _actions, _PipelineMapping, and _temp)...");
-
-  const items = await fs.promises.readdir(work, { withFileTypes: true });
-  const uploadItems = items.filter((item) =>
-    item.name !== "_actions" && item.name !== "_PipelineMapping" && item.name !== "_temp"
-  );
-
-  const total = uploadItems.length;
-  core.info(`==> SCP upload queue: ${total} top-level item(s)`);
-
-  for (let i = 0; i < uploadItems.length; i++) {
-    const item = uploadItems[i];
-    const itemName = item.name;
-    const percent = total > 0 ? Math.round(((i + 1) / total) * 100) : 100;
-
-    const localPath = path.join(work, itemName);
-    const scpArgs = [
-      "-O",
-      "-r",
-      "-p",
-      "-o", "StrictHostKeyChecking=no",
-      "-o", "UserKnownHostsFile=/dev/null",
-      localPath,
-      `${sshHost}:${vmwork}/`
-    ];
-
-    core.info(`[${i + 1}/${total}] ${percent}% Uploading: ${localPath} -> ${sshHost}:${vmwork}/`);
-    await exec.exec("scp", scpArgs, { silent: true });
-  }
-
-  core.info("==> Done.");
-}
 
 // Generate an SSH key pair for VM access
 async function generateSSHKey(keyPath) {
@@ -457,6 +371,20 @@ async function hasRsyncInVM(sshHost) {
   return rc === 0;
 }
 
+// State for the post step (cleanup.js). It is saved as soon as each value is
+// known, and saved again after copyback: copyback copies the VM's _temp back
+// over the runner's, which replaces the runner's GITHUB_STATE file (created
+// empty in the VM) and would otherwise erase everything saved before it.
+const cleanupState = {};
+function saveCleanupState(name, value) {
+  if (name) {
+    cleanupState[name] = value;
+  }
+  for (const [k, v] of Object.entries(cleanupState)) {
+    core.saveState(k, v);
+  }
+}
+
 async function main() {
   try {
     // 1. Inputs
@@ -513,6 +441,7 @@ async function main() {
       }
       sshKeyPath = path.join(sshDir, "hurd_vm_key");
       sshKeyPub = await generateSSHKey(sshKeyPath);
+      saveCleanupState('sshKeyPath', sshKeyPath);
       core.info(`SSH public key: ${sshKeyPub}`);
     } finally {
       core.endGroup();
@@ -633,7 +562,19 @@ async function main() {
 
     core.startGroup("Starting Hurd VM");
     try {
+      // Save before starting, so the post step can stop QEMU even if a later step fails.
+      saveCleanupState('pidFile', path.join(os.tmpdir(), 'hurd-vm.pid'));
       await startQemu(qemuSystem, imagePath, mem, cpu, sshPort, natPortsList, debug);
+      // Also record QEMU's pid itself, so cleanup does not depend on the pid
+      // file still being there when the post step runs.
+      const pidFile = path.join(os.tmpdir(), 'hurd-vm.pid');
+      try {
+        const qemuPid = fs.readFileSync(pidFile, 'utf8').trim();
+        saveCleanupState('qemuPid', qemuPid);
+        core.info(`QEMU pid: ${qemuPid}`);
+      } catch (e) {
+        core.warning(`Could not read QEMU pid file ${pidFile}: ${e.message}`);
+      }
     } finally {
       core.endGroup();
     }
@@ -680,15 +621,6 @@ async function main() {
       userEnvNames: userEnvNames
     };
 
-    // 11. Register custom shell wrapper
-    const localBinDir = path.join(process.env["HOME"], ".local", "bin");
-    if (!fs.existsSync(localBinDir)) {
-      fs.mkdirSync(localBinDir, { recursive: true });
-    }
-    const sshWrapperPath = path.join(localBinDir, sshHostAlias);
-    fs.writeFileSync(sshWrapperPath, `#!/usr/bin/env sh\n\nssh ${sshHostAlias} sh<$1\n`);
-    fs.chmodSync(sshWrapperPath, '755');
-
     // 12. onStarted hook
     const onStartedHook = path.join(__dirname, 'hooks', 'onStarted.sh');
     if (fs.existsSync(onStartedHook)) {
@@ -731,30 +663,17 @@ async function main() {
     if (isScpOrRsync) {
       core.startGroup("Syncing source code to VM");
       try {
-        await execSSH(`rm -rf ${vmwork}`, { ...sshConfig });
-        await execSSH(`mkdir -p ${vmwork}`, { ...sshConfig });
-        if (effectiveSync === 'scp') {
-          core.info("Syncing via SCP");
-          await scpToVM(sshHostAlias, work, vmwork, debug);
-        } else {
-          core.info("Syncing via Rsync");
-          const rsyncArgs = [
-            debug === 'true' ? "-avrtopg" : "-artopg",
-            "--exclude", "_actions",
-            "--exclude", "_PipelineMapping",
-            "--exclude", "_temp",
-            "-e", "ssh",
-            work + "/",
-            `${sshHostAlias}:${vmwork}/`
-          ];
-          await exec.exec("rsync", rsyncArgs);
-          if (debug === 'true') {
-            core.startGroup("Debug: VM work directory");
-            try {
-              await execSSH(`ls -la ${vmwork}`, { ...sshConfig });
-            } finally {
-              core.endGroup();
-            }
+        // Short, idempotent housekeeping commands get a timeout and retries
+        // so a wedged ssh session cannot hang the job for the 6h maximum.
+        await execSSH(`rm -rf ${vmwork}`, { ...sshConfig }, false, false, QUICK_RM);
+        await execSSH(`mkdir -p ${vmwork}`, { ...sshConfig }, false, false, QUICK);
+        await pushToVM(effectiveSync, sshHostAlias, work, vmwork, debug);
+        if (debug === 'true') {
+          core.startGroup("Debug: VM work directory");
+          try {
+            await execSSH(`ls -la ${vmwork}`, { ...sshConfig }, false, false, QUICK);
+          } finally {
+            core.endGroup();
           }
         }
       } finally {
@@ -765,10 +684,46 @@ async function main() {
     if (effectiveSync !== 'no') {
       core.startGroup("Creating workdir symlink");
       try {
-        await execSSH(`ln -sf ${vmwork} $HOME/work`, { ...sshConfig });
+        // Link $HOME/work to the VM work dir, unless they are the same path
+        // (as for root, where vmwork is /root/work): there `ln` would create a
+        // self-referencing work/work link inside the workspace. Also safe to
+        // retry: an existing $HOME/work is left alone.
+        const linkCmd = [
+          `vmwork=${shellQuote(vmwork)}`,
+          'home=$(cd "$HOME" && pwd -P)',
+          'if [ "$home/work" != "$vmwork" ] && [ ! -e "$HOME/work" ] && [ ! -L "$HOME/work" ]; then',
+          '  ln -s "$vmwork" "$HOME/work"',
+          'fi',
+        ].join('\n');
+        await execSSH(linkCmd, { ...sshConfig }, false, false, QUICK);
       } finally {
         core.endGroup();
       }
+    }
+
+    // Register custom shell wrapper (`shell: hurd {0}`). Each such step runs
+    // shell.js, which syncs the work tree to the VM, runs the script in
+    // $GITHUB_WORKSPACE with the same env rewriting as prepare/run, and copies
+    // the tree back (unless copyback is false).
+    {
+      const localBinDir = path.join(process.env["HOME"], ".local", "bin");
+      if (!fs.existsSync(localBinDir)) {
+        fs.mkdirSync(localBinDir, { recursive: true });
+      }
+      const shellConfigPath = path.join(localBinDir, `.${sshHostAlias}-shell.json`);
+      fs.writeFileSync(shellConfigPath, JSON.stringify({
+        host: sshHostAlias,
+        work,
+        vmwork,
+        userEnvNames,
+        sync: effectiveSync,
+        copyback,
+        debug,
+      }, null, 2));
+      const sshWrapperPath = path.join(localBinDir, sshHostAlias);
+      fs.writeFileSync(sshWrapperPath,
+        `#!/usr/bin/env sh\n\nexec ${shellQuote(process.execPath)} ${shellQuote(path.join(__dirname, 'shell.js'))} ${shellQuote(shellConfigPath)} "$1"\n`);
+      fs.chmodSync(sshWrapperPath, '755');
     }
 
     // 14. onInitialized hook
@@ -783,79 +738,50 @@ async function main() {
       }
     }
 
-    // 15. prepare
-    core.startGroup("Run 'prepare' in VM");
-    try {
-      if (prepare) {
-        const prepareCmd = (effectiveSync !== 'no') ? `cd "$GITHUB_WORKSPACE"\n${prepare}` : prepare;
-        await execSSH(prepareCmd, { ...sshConfig });
+    // 15./16. prepare and run. A failure is remembered rather than thrown
+    // right away, so that copyback still happens: build logs and other
+    // results are most needed when something failed. The step then fails.
+    let stepError = null;
+    const runStep = async (name, script) => {
+      if (stepError || !script) return;
+      core.startGroup(`Run '${name}' in VM`);
+      try {
+        const cmd = (effectiveSync !== 'no') ? `cd "$GITHUB_WORKSPACE"\n${script}` : script;
+        await execSSH(cmd, { ...sshConfig });
+      } catch (err) {
+        if (debugOnError) {
+          await handleErrorWithDebug(sshHostAlias, debug);
+        } else {
+          stepError = new Error(`'${name}' failed in the VM: ${err.message}`);
+        }
+      } finally {
+        core.endGroup();
       }
-    } catch (err) {
-      if (debugOnError) {
-        await handleErrorWithDebug(sshHostAlias, debug);
-      } else {
-        throw err;
-      }
-    } finally {
-      core.endGroup();
-    }
+    };
+    await runStep('prepare', prepare);
+    await runStep('run', run);
 
-    // 16. run
-    core.startGroup("Run 'run' in VM");
-    try {
-      if (run) {
-        const runCmd = (effectiveSync !== 'no') ? `cd "$GITHUB_WORKSPACE"\n${run}` : run;
-        await execSSH(runCmd, { ...sshConfig });
-      }
-    } catch (err) {
-      if (debugOnError) {
-        await handleErrorWithDebug(sshHostAlias, debug);
-      } else {
-        throw err;
-      }
-    } finally {
-      core.endGroup();
-    }
-
-    // 17. Copyback results from VM to host
+    // 17. Copyback results from VM to host, whether or not prepare/run succeeded.
     if (copyback !== 'false' && effectiveSync !== 'no') {
       const workspace = process.env['GITHUB_WORKSPACE'];
       if (workspace) {
         core.startGroup("Copyback artifacts");
         try {
-          if (effectiveSync === 'scp') {
-            const remoteTarCmd = `cd "${vmwork}" && tar -cf - --exclude .git .`;
-            core.info(`Remote tar: ${remoteTarCmd}`);
-            await new Promise((resolve, reject) => {
-              const sshProc = spawn("ssh", ["-o", "StrictHostKeyChecking=no", sshHostAlias, remoteTarCmd]);
-              const tarProc = spawn("tar", ["-xf", "-"], { cwd: work });
-              sshProc.stdout.pipe(tarProc.stdin);
-              sshProc.stderr.on('data', (d) => core.info(`[SSH] ${d}`));
-              tarProc.stderr.on('data', (d) => core.info(`[TAR] ${d}`));
-              sshProc.on('close', (code) => { if (code !== 0) reject(new Error(`SSH exited ${code}`)); });
-              tarProc.on('close', (code) => { if (code !== 0) reject(new Error(`tar exited ${code}`)); else resolve(); });
-              sshProc.on('error', reject);
-              tarProc.on('error', reject);
-            });
-          } else {
-            await exec.exec("rsync", [
-              debug === 'true' ? "-av" : "-a",
-              "--exclude", ".git",
-              "-e", "ssh",
-              `${sshHostAlias}:${vmwork}/`,
-              `${work}/`
-            ]);
-          }
+          await pullFromVM(effectiveSync, sshHostAlias, work, vmwork, debug);
+        } catch (err) {
+          if (!stepError) throw err;
+          // Do not let a copyback problem hide the real failure.
+          core.warning(`Copyback failed: ${err.message}`);
         } finally {
+          saveCleanupState();
           core.endGroup();
         }
       }
     }
 
-    // 18. Save state for cleanup
-    const pidFile = path.join(os.tmpdir(), 'hurd-vm.pid');
-    core.saveState('pidFile', pidFile);
-    core.saveState('sshKeyPath', sshKeyPath);
+    if (stepError) {
+      throw stepError;
+    }
 
   } catch (error) {
     core.setFailed(error.message);
