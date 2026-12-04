@@ -114,26 +114,35 @@ export function runSSHOnce(sshHost, input, silent = false, timeoutMs = 0) {
       cleanup();
       reject(err);
     });
-    // After a timeout kill, settle on 'exit': 'close' also waits for the
-    // stdio pipes, which a leftover child process could keep open.
-    child.on("exit", () => {
-      if (settled || !timedOut) return;
-      settled = true;
-      cleanup();
-      child.stdout.destroy();
-      child.stderr.destroy();
-      reject(new Error(`ssh timed out after ${timeoutMs}ms`));
-    });
-    child.on("close", (code) => {
+    // Once ssh exits, settle without waiting indefinitely for its output
+    // pipes, which a leftover child process could keep open. After a timeout
+    // kill, settle at once; otherwise allow up to DRAIN_MS for the remaining
+    // output to arrive ('close'), as @actions/exec does.
+    const DRAIN_MS = 10000;
+    let drainTimer = null;
+    const finish = (code) => {
       if (settled) return;
       settled = true;
       cleanup();
+      if (drainTimer) clearTimeout(drainTimer);
+      child.stdout.destroy();
+      child.stderr.destroy();
       if (timedOut) {
         reject(new Error(`ssh timed out after ${timeoutMs}ms`));
       } else {
         resolve(code == null ? 1 : code);
       }
+    };
+    child.on("exit", (code) => {
+      if (settled) return;
+      cleanup();
+      if (timedOut) {
+        finish(code);
+      } else {
+        drainTimer = setTimeout(() => finish(code), DRAIN_MS);
+      }
     });
+    child.on("close", (code) => finish(code));
 
     // Feed the script to ssh stdin and close it so the remote sh sees EOF.
     child.stdin.on("error", () => { /* ignore EPIPE if ssh already exited */ });

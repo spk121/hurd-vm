@@ -371,6 +371,20 @@ async function hasRsyncInVM(sshHost) {
   return rc === 0;
 }
 
+// State for the post step (cleanup.js). It is saved as soon as each value is
+// known, and saved again after copyback: copyback copies the VM's _temp back
+// over the runner's, which replaces the runner's GITHUB_STATE file (created
+// empty in the VM) and would otherwise erase everything saved before it.
+const cleanupState = {};
+function saveCleanupState(name, value) {
+  if (name) {
+    cleanupState[name] = value;
+  }
+  for (const [k, v] of Object.entries(cleanupState)) {
+    core.saveState(k, v);
+  }
+}
+
 async function main() {
   try {
     // 1. Inputs
@@ -427,7 +441,7 @@ async function main() {
       }
       sshKeyPath = path.join(sshDir, "hurd_vm_key");
       sshKeyPub = await generateSSHKey(sshKeyPath);
-      core.saveState('sshKeyPath', sshKeyPath);
+      saveCleanupState('sshKeyPath', sshKeyPath);
       core.info(`SSH public key: ${sshKeyPub}`);
     } finally {
       core.endGroup();
@@ -549,14 +563,14 @@ async function main() {
     core.startGroup("Starting Hurd VM");
     try {
       // Save before starting, so the post step can stop QEMU even if a later step fails.
-      core.saveState('pidFile', path.join(os.tmpdir(), 'hurd-vm.pid'));
+      saveCleanupState('pidFile', path.join(os.tmpdir(), 'hurd-vm.pid'));
       await startQemu(qemuSystem, imagePath, mem, cpu, sshPort, natPortsList, debug);
       // Also record QEMU's pid itself, so cleanup does not depend on the pid
       // file still being there when the post step runs.
       const pidFile = path.join(os.tmpdir(), 'hurd-vm.pid');
       try {
         const qemuPid = fs.readFileSync(pidFile, 'utf8').trim();
-        core.saveState('qemuPid', qemuPid);
+        saveCleanupState('qemuPid', qemuPid);
         core.info(`QEMU pid: ${qemuPid}`);
       } catch (e) {
         core.warning(`Could not read QEMU pid file ${pidFile}: ${e.message}`);
@@ -759,6 +773,7 @@ async function main() {
           // Do not let a copyback problem hide the real failure.
           core.warning(`Copyback failed: ${err.message}`);
         } finally {
+          saveCleanupState();
           core.endGroup();
         }
       }

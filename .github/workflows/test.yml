@@ -94,7 +94,7 @@ jobs:
       shell: hurd {0}
       run: |
         pwd
-        [ "$(pwd)" = "$GITHUB_WORKSPACE" ]
+        [ "$(pwd)" = "$GITHUB_WORKSPACE" ] || { echo "wrong working directory: $(pwd)"; exit 1; }
         echo "fromshellstep" > shellstep.txt
         uname -a
         ls -lah
