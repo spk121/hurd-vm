@@ -73,7 +73,9 @@ To use true `rsync` mode, install `rsync` in the VM first (for example in `prepa
 
 Set `sync: no` to skip file syncing entirely.
 
-When using `rsync` or `scp`, you can set `copyback: false` to skip copying files back from the VM to the host:
+When using `rsync` or `scp`, files are copied back from the VM to the host after `run`, even when `prepare` or `run` fails (the step still fails), so build logs and test results can be uploaded by later steps such as `if: always()` artifact uploads.
+
+You can set `copyback: false` to skip copying files back from the VM to the host:
 
 ```yaml
     - name: Test

@@ -427,6 +427,7 @@ async function main() {
       }
       sshKeyPath = path.join(sshDir, "hurd_vm_key");
       sshKeyPub = await generateSSHKey(sshKeyPath);
+      core.saveState('sshKeyPath', sshKeyPath);
       core.info(`SSH public key: ${sshKeyPub}`);
     } finally {
       core.endGroup();
@@ -547,6 +548,8 @@ async function main() {
 
     core.startGroup("Starting Hurd VM");
     try {
+      // Save before starting, so the post step can stop QEMU even if a later step fails.
+      core.saveState('pidFile', path.join(os.tmpdir(), 'hurd-vm.pid'));
       await startQemu(qemuSystem, imagePath, mem, cpu, sshPort, natPortsList, debug);
     } finally {
       core.endGroup();
@@ -711,57 +714,49 @@ async function main() {
       }
     }
 
-    // 15. prepare
-    core.startGroup("Run 'prepare' in VM");
-    try {
-      if (prepare) {
-        const prepareCmd = (effectiveSync !== 'no') ? `cd "$GITHUB_WORKSPACE"\n${prepare}` : prepare;
-        await execSSH(prepareCmd, { ...sshConfig });
+    // 15./16. prepare and run. A failure is remembered rather than thrown
+    // right away, so that copyback still happens: build logs and other
+    // results are most needed when something failed. The step then fails.
+    let stepError = null;
+    const runStep = async (name, script) => {
+      if (stepError || !script) return;
+      core.startGroup(`Run '${name}' in VM`);
+      try {
+        const cmd = (effectiveSync !== 'no') ? `cd "$GITHUB_WORKSPACE"\n${script}` : script;
+        await execSSH(cmd, { ...sshConfig });
+      } catch (err) {
+        if (debugOnError) {
+          await handleErrorWithDebug(sshHostAlias, debug);
+        } else {
+          stepError = new Error(`'${name}' failed in the VM: ${err.message}`);
+        }
+      } finally {
+        core.endGroup();
       }
-    } catch (err) {
-      if (debugOnError) {
-        await handleErrorWithDebug(sshHostAlias, debug);
-      } else {
-        throw err;
-      }
-    } finally {
-      core.endGroup();
-    }
+    };
+    await runStep('prepare', prepare);
+    await runStep('run', run);
 
-    // 16. run
-    core.startGroup("Run 'run' in VM");
-    try {
-      if (run) {
-        const runCmd = (effectiveSync !== 'no') ? `cd "$GITHUB_WORKSPACE"\n${run}` : run;
-        await execSSH(runCmd, { ...sshConfig });
-      }
-    } catch (err) {
-      if (debugOnError) {
-        await handleErrorWithDebug(sshHostAlias, debug);
-      } else {
-        throw err;
-      }
-    } finally {
-      core.endGroup();
-    }
-
-    // 17. Copyback results from VM to host
+    // 17. Copyback results from VM to host, whether or not prepare/run succeeded.
     if (copyback !== 'false' && effectiveSync !== 'no') {
       const workspace = process.env['GITHUB_WORKSPACE'];
       if (workspace) {
         core.startGroup("Copyback artifacts");
         try {
           await pullFromVM(effectiveSync, sshHostAlias, work, vmwork, debug);
+        } catch (err) {
+          if (!stepError) throw err;
+          // Do not let a copyback problem hide the real failure.
+          core.warning(`Copyback failed: ${err.message}`);
         } finally {
           core.endGroup();
         }
       }
     }
 
-    // 18. Save state for cleanup
-    const pidFile = path.join(os.tmpdir(), 'hurd-vm.pid');
-    core.saveState('pidFile', pidFile);
-    core.saveState('sshKeyPath', sshKeyPath);
+    if (stepError) {
+      throw stepError;
+    }
 
   } catch (error) {
     core.setFailed(error.message);
