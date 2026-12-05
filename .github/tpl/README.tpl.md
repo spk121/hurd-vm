@@ -66,7 +66,9 @@ To use true `rsync` mode, install `rsync` in the VM first (for example in `prepa
 
 Set `sync: no` to skip file syncing entirely.
 
-When using `rsync` or `scp`, you can set `copyback: false` to skip copying files back from the VM to the host:
+When using `rsync` or `scp`, files are copied back from the VM to the host after `run`, even when `prepare` or `run` fails (the step still fails), so build logs and test results can be uploaded by later steps such as `if: always()` artifact uploads.
+
+You can set `copyback: false` to skip copying files back from the VM to the host:
 
 ```yaml
     - name: Test
@@ -117,6 +119,8 @@ The VM uses 1 CPU core by default. Use `cpu` to increase it:
 
 You can use multiple steps with a custom shell:
 
+Each custom shell step starts in `$GITHUB_WORKSPACE` inside the VM. With `sync: rsync` or `sync: scp`, the work tree is copied into the VM before the step and back to the runner after it (unless `copyback: false`), so files created in a custom shell step are visible to later host steps.
+
 ```yaml
     steps:
     - uses: actions/checkout@v6
@@ -127,13 +131,11 @@ You can use multiple steps with a custom shell:
     - name: Custom shell step 1
       shell: {{VM_OS_NAME}} {0}
       run: |
-        cd $GITHUB_WORKSPACE;
         pwd
         echo "this is step 1, running inside the VM"
     - name: Custom shell step 2
       shell: {{VM_OS_NAME}} {0}
       run: |
-        cd $GITHUB_WORKSPACE;
         pwd
         echo "this is step 2, running inside the VM"
 ```
@@ -192,3 +194,13 @@ We use QEMU to run the {{VM_NAME}} VM.
 
 Debian GNU/Hurd is a port of the Debian GNU system to the GNU Hurd kernel (based on GNU Mach).
 More information: https://www.debian.org/ports/hurd/
+
+## 10. Upgrading from v1
+
+v2 changes behaviour that workflows may depend on:
+
+- **Copyback also happens when `prepare` or `run` fails.** The step still fails afterwards with the original error (except with `debug-on-error: true`: after the debugging pause ends, the action continues as if the script had succeeded, as in v1). Workarounds that make `run` always `exit 0` just to get files back are no longer needed; upload logs in a later step with `if: always()`.
+- **Custom shell steps (`shell: hurd {0}`) start in `$GITHUB_WORKSPACE`** inside the VM, with `GITHUB_*` and `envs` paths rewritten to the VM, and with `sync: rsync` or `scp` they copy the work tree into the VM before the step and back after it (unless `copyback: false`). The upload copies the runner's tree over the VM's without deleting anything: files changed on both sides take the runner's version (including everything under `.git`, which copyback never brings back), while files that exist only in the VM remain for later steps. Steps are therefore not isolated from each other.
+- **`scp` inside the VM does not copy files to the runner**: `scp file .` in `run` copies within the VM. Files reach the runner through copyback.
+- **The `$HOME/work` symlink is not created when it would point to itself** (as for `root`, whose work directory is `/root/work`).
+- A failed step now reports `'run' failed in the VM: ssh exited with code N` (or `'prepare' …`).

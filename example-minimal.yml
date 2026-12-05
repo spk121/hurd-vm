@@ -42,7 +42,7 @@ jobs:
           fetch-depth: 1
 
       - name: Run in Debian GNU/Hurd VM
-        uses: spk121/hurd-vm@v1
+        uses: spk121/hurd-vm@v2
         with:
           sync: scp
           run: |
