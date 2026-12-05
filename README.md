@@ -201,3 +201,13 @@ We use QEMU to run the Debian GNU/Hurd VM.
 
 Debian GNU/Hurd is a port of the Debian GNU system to the GNU Hurd kernel (based on GNU Mach).
 More information: https://www.debian.org/ports/hurd/
+
+## 10. Upgrading from v1
+
+v2 changes behaviour that workflows may depend on:
+
+- **Copyback also happens when `prepare` or `run` fails.** The step still fails afterwards with the original error. Workarounds that make `run` always `exit 0` just to get files back are no longer needed; upload logs in a later step with `if: always()`.
+- **Custom shell steps (`shell: hurd {0}`) start in `$GITHUB_WORKSPACE`** inside the VM, with `GITHUB_*` and `envs` paths rewritten to the VM, and with `sync: rsync` or `scp` they copy the work tree into the VM before the step and back after it (unless `copyback: false`). Each step starts from the runner's tree, so changes made only in the VM (including to `.git`) do not carry over to the next step.
+- **`scp` inside the VM does not copy files to the runner**: `scp file .` in `run` copies within the VM. Files reach the runner through copyback.
+- **The `$HOME/work` symlink is not created when it would point to itself** (as for `root`, whose work directory is `/root/work`).
+- A failed step now reports `'run' failed in the VM: ssh exited with code N` (or `'prepare' …`).
